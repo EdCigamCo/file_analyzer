@@ -1,17 +1,12 @@
 package main
 
 import (
-	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
-	"time"
 )
 
 type FileInfo struct {
@@ -38,75 +33,39 @@ func NewFileProcessor() *FileProcessor {
 	}
 }
 
-func (p *FileProcessor) processFile(filePath string) FileInfo {
-	time.Sleep(100 * time.Millisecond)
-
-	info := FileInfo{Path: filePath}
-
-	fileInfo, err := os.Stat(filePath)
-	if err != nil {
-		info.Error = err
-		return info
-	}
-	info.Size = fileInfo.Size()
-
-	file, err := os.Open(filePath)
-	if err != nil {
-		info.Error = err
-		return info
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	lineCount := 0
-	wordCount := 0
-	content := ""
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		lineCount++
-		words := strings.Fields(line)
-		wordCount += len(words)
-		content += line + "\n"
-	}
-	if err := scanner.Err(); err != nil {
-		info.Error = err
-		return info
-	}
-
-	info.Lines = lineCount
-	info.Words = wordCount
-
-	hash := sha256.Sum256([]byte(content))
-	info.Hash = hex.EncodeToString(hash[:])
-	info.Processed = true
-	return info
-}
-
-func (p *FileProcessor) ProcessDirectory(dirPath string) error {
+func (p *FileProcessor) ProcessDirectory(dirPath string, maxWorkers int) error {
 	files, err := getFilesList(dirPath)
 	if err != nil {
 		return err
 	}
-	log.Printf("📁 Found %d files to process", len(files))
-	log.Printf("🚀 Starting parallel processing with goroutines...")
 
-	for i, file := range files {
+	totalFiles := len(files)
+	log.Printf("📁 Found %d files to process", totalFiles)
+	log.Printf("🚀 Starting parallel processing with %d workers using channels...", maxWorkers)
+
+	input := make(chan string, totalFiles)
+	output := make(chan FileInfo, totalFiles)
+	done := make(chan bool)
+
+	for i := 0; i < maxWorkers; i++ {
 		p.wg.Add(1)
-
-		go func() {
-			defer p.wg.Done()
-			log.Printf("🔄 Goroutine started for %d/%d: %s", i+1, len(files), file)
-			result := p.processFile(file)
-			p.saveResult(result)
-
-			log.Printf("🏁 Goroutine finished for: %s", file)
-		}()
+		go worker(i+1, input, output, &p.wg)
 	}
 
-	log.Printf("⏳ Waiting for all goroutines to finish...")
+	go p.resultCollector(output, done, totalFiles)
+
+	go func() {
+		for _, file := range files {
+			input <- file
+		}
+		close(input)
+	}()
+
 	p.wg.Wait()
-	log.Printf("🎉 All goroutines completed!")
+	close(output)
+
+	<-done
+	log.Printf("🎉 All workers completed and results collected!")
 
 	return nil
 }
@@ -158,7 +117,7 @@ func (p *FileProcessor) PrintSummary() {
 		}
 	}
 
-	fmt.Printf("\n📊 Итоги обработки:\n")
+	fmt.Printf("\n📊 Итоги обработки (с каналами):\n")
 	fmt.Printf("========================================\n")
 	fmt.Printf("Всего файлов обработано: %d\n", totalFiles)
 	fmt.Printf("Успешно: %d\n", totalFiles-errorCount)
@@ -196,22 +155,30 @@ func (p *FileProcessor) PrintSummary() {
 	}
 }
 
-func (p *FileProcessor) saveResult(result FileInfo) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *FileProcessor) resultCollector(output <-chan FileInfo, done chan<- bool, totalFiles int) {
+	processedCount := 0
 
-	p.stats[result.Path] = result
+	for result := range output {
+		p.mu.Lock()
+		p.stats[result.Path] = result
 
-	if result.Processed {
-		p.duplicates[result.Hash] = append(p.duplicates[result.Hash], result.Path)
+		if result.Processed {
+			p.duplicates[result.Hash] = append(p.duplicates[result.Hash], result.Path)
+		}
+		p.mu.Unlock()
+
+		if result.Error != nil {
+			log.Printf("❌ %s: ERROR - %v", result.Path, result.Error)
+		} else {
+			log.Printf("📊 %s: %d bytes, %d lines, %d words",
+				result.Path, result.Size, result.Lines, result.Words)
+		}
+
+		processedCount++
+		log.Printf("📈 Progress: %d/%d files processed", processedCount, totalFiles)
 	}
 
-	if result.Error != nil {
-		log.Printf("❌ %s: ERROR - %v", result.Path, result.Error)
-	} else {
-		log.Printf("✅ %s: %d bytes, %d lines, %d words",
-			result.Path, result.Size, result.Lines, result.Words)
-	}
+	done <- true
 }
 
 func getFilesList(dirPath string) ([]string, error) {

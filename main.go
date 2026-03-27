@@ -17,21 +17,30 @@ func main() {
 	}
 	dirPath := os.Args[1]
 
+	var maxWorkers int
+	if len(os.Args) >= 3 {
+		_, err := fmt.Sscanf(os.Args[2], "%d", &maxWorkers)
+		if err != nil {
+			log.Printf("Invalid maxWorkers value, using default: 3")
+			maxWorkers = 3
+		}
+	}
+
 	if _, err := os.Stat(dirPath); os.IsNotExist(err) {
 		log.Fatalf("❌ Directory %s does not exist", dirPath)
 	}
 
 	processor := NewFileProcessor()
 
-	log.Printf("🚀 Starting to process directory: %s", dirPath)
+	log.Printf("🚀 Starting to process directory: %s with %d workers", dirPath, maxWorkers)
 	start := time.Now()
 
-	if err := processor.ProcessDirectory(dirPath); err != nil {
+	if err := processor.ProcessDirectory(dirPath, maxWorkers); err != nil {
 		log.Fatalf("❌ Error processing directory: %v", err)
 	}
 
 	duration := time.Since(start)
-	log.Printf("🎉 Parallel processing completed in %v", duration)
+	log.Printf("🎉 Channel-based processing completed in %v", duration)
 
 	processor.PrintSummary()
 }
