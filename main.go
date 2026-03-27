@@ -31,7 +31,7 @@ func main() {
 	}
 
 	duration := time.Since(start)
-	log.Printf("🎉 Processing completed in %v", duration)
+	log.Printf("🎉 Parallel processing completed in %v", duration)
 
 	processor.PrintSummary()
 }

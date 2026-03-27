@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +27,8 @@ type FileInfo struct {
 type FileProcessor struct {
 	stats      map[string]FileInfo
 	duplicates map[string][]string
+	mu         sync.RWMutex
+	wg         sync.WaitGroup
 }
 
 func NewFileProcessor() *FileProcessor {
@@ -86,28 +89,32 @@ func (p *FileProcessor) ProcessDirectory(dirPath string) error {
 		return err
 	}
 	log.Printf("📁 Found %d files to process", len(files))
+	log.Printf("🚀 Starting parallel processing with goroutines...")
 
 	for i, file := range files {
-		log.Printf("🔄 Processing %d/%d: %s", i+1, len(files), file)
+		p.wg.Add(1)
 
-		result := p.processFile(file)
-		p.stats[result.Path] = result
+		go func() {
+			defer p.wg.Done()
+			log.Printf("🔄 Goroutine started for %d/%d: %s", i+1, len(files), file)
+			result := p.processFile(file)
+			p.saveResult(result)
 
-		if result.Processed {
-			p.duplicates[result.Hash] = append(p.duplicates[result.Hash], result.Path)
-		}
-
-		if result.Error != nil {
-			log.Printf("❌ %s: ERROR - %v", result.Path, result.Error)
-		} else {
-			log.Printf("✅ %s: %d bytes, %d lines, %d words",
-				result.Path, result.Size, result.Lines, result.Words)
-		}
+			log.Printf("🏁 Goroutine finished for: %s", file)
+		}()
 	}
+
+	log.Printf("⏳ Waiting for all goroutines to finish...")
+	p.wg.Wait()
+	log.Printf("🎉 All goroutines completed!")
+
 	return nil
 }
 
 func (p *FileProcessor) GetStats() ([]FileInfo, map[string][]string) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	stats := make([]FileInfo, 0, len(p.stats))
 	for _, info := range p.stats {
 		stats = append(stats, info)
@@ -186,6 +193,24 @@ func (p *FileProcessor) PrintSummary() {
 		fmt.Printf("Всего файлов-дублей: %d\n", duplicateCount)
 	} else {
 		fmt.Printf("\n✅ Дубликаты не обнаружены\n")
+	}
+}
+
+func (p *FileProcessor) saveResult(result FileInfo) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.stats[result.Path] = result
+
+	if result.Processed {
+		p.duplicates[result.Hash] = append(p.duplicates[result.Hash], result.Path)
+	}
+
+	if result.Error != nil {
+		log.Printf("❌ %s: ERROR - %v", result.Path, result.Error)
+	} else {
+		log.Printf("✅ %s: %d bytes, %d lines, %d words",
+			result.Path, result.Size, result.Lines, result.Words)
 	}
 }
 
