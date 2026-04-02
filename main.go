@@ -25,6 +25,9 @@ func main() {
 			log.Printf("Invalid maxWorkers value, using default: 3")
 			maxWorkers = 3
 		}
+	} else {
+		log.Printf("No maxWorkers value provided, using default: 3")
+		maxWorkers = 3
 	}
 
 	var timeoutSeconds int
@@ -66,23 +69,17 @@ func main() {
 		}
 	}()
 
-	log.Printf("🚀 Starting to process directory: %s with %d workers", dirPath, maxWorkers)
+	log.Printf("🚀 Starting errgroup processing: %s, workers: %d", dirPath, maxWorkers)
 	start := time.Now()
 
-	err := processor.ProcessDirectory(ctx, dirPath, maxWorkers)
+	err := processor.ProcessDirectoryWithErrgroup(ctx, dirPath, maxWorkers)
 
 	duration := time.Since(start)
 
 	if err != nil {
-		if err == context.DeadlineExceeded {
-			log.Printf("⏰ Processing cancelled due to timeout after %v", duration)
-		} else if err == context.Canceled {
-			log.Printf("⏹️ Processing cancelled by context after %v", duration)
-		} else {
-			log.Printf("❌ Error processing directory: %v", err)
-		}
+		log.Printf("❌ Processing finished with error: %v", err)
 	} else {
-		log.Printf("🎉 Context-aware processing completed in %v", duration)
+		log.Printf("🎉 Errgroup processing completed in %v", duration)
 	}
 
 	processor.PrintSummary()

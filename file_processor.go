@@ -3,12 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"golang.org/x/sync/errgroup"
 	"log"
-	"os"
-	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
-	"time"
 )
 
 type FileInfo struct {
@@ -25,7 +24,6 @@ type FileProcessor struct {
 	stats      map[string]FileInfo
 	duplicates map[string][]string
 	mu         sync.RWMutex
-	wg         sync.WaitGroup
 }
 
 func NewFileProcessor() *FileProcessor {
@@ -35,7 +33,8 @@ func NewFileProcessor() *FileProcessor {
 	}
 }
 
-func (p *FileProcessor) ProcessDirectory(ctx context.Context, dirPath string, maxWorkers int) error {
+func (p *FileProcessor) ProcessDirectoryWithErrgroup(ctx context.Context, dirPath string, maxWorkers int) error {
+	// Получаем список файлов
 	files, err := getFilesList(dirPath)
 	if err != nil {
 		return err
@@ -43,65 +42,56 @@ func (p *FileProcessor) ProcessDirectory(ctx context.Context, dirPath string, ma
 
 	totalFiles := len(files)
 	log.Printf("📁 Found %d files to process", totalFiles)
-	log.Printf("🚀 Starting parallel processing with %d workers using context...", maxWorkers)
+	log.Printf("🚀 Starting processing with errgroup (%d workers)...", maxWorkers)
 
-	input := make(chan string, totalFiles)
-	output := make(chan FileInfo, totalFiles)
-	done := make(chan bool, 1)
+	g, ctx := errgroup.WithContext(ctx)
 
-	for i := 0; i < maxWorkers; i++ {
-		p.wg.Add(1)
-		go worker(ctx, i+1, input, output, &p.wg)
-	}
+	g.SetLimit(maxWorkers)
 
-	go p.resultCollector(ctx, output, done, totalFiles)
+	// Канал для результатов (буферизованный для производительности)
+	results := make(chan FileInfo, totalFiles)
 
+	collectorDone := make(chan error, 1)
 	go func() {
-		defer close(input)
-		for i, file := range files {
+		collectorDone <- p.resultCollector(ctx, results, totalFiles)
+	}()
+
+	for _, file := range files {
+		file := file // capture range variable
+
+		g.Go(func() error {
+			// Обрабатываем файл и возвращаем ошибку (если есть)
+			result, err := processFileWithError(ctx, file)
+
+			// Отправляем результат в канал, если контекст не отменен
 			select {
-			case input <- file:
-				log.Printf("📨 Sent task %d/%d: %s", i+1, totalFiles, file)
+			case results <- result:
+				return err
 			case <-ctx.Done():
-				log.Printf("⚠️ Task distribution cancelled")
-				return
+				return ctx.Err()
 			}
-		}
-
-		log.Printf("📨 All tasks distributed")
-	}()
-
-	go func() {
-		p.wg.Wait()
-		close(output)
-		log.Printf("👷 All workers finished")
-	}()
-
-	select {
-	case <-done:
-		log.Printf("🎉 Processing completed successfully!")
-		return nil
-	case <-ctx.Done():
-		log.Printf("⚠️ Processing cancelled: %v", ctx.Err())
-
-		waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-
-		waitDone := make(chan struct{})
-		go func() {
-			p.wg.Wait()
-			close(waitDone)
-		}()
-
-		select {
-		case <-waitDone:
-			log.Printf("✅ All workers finished gracefully after cancellation")
-		case <-waitCtx.Done():
-			log.Printf("⏰ Some workers didn't finish in time after cancellation")
-		}
-
-		return ctx.Err()
+		})
 	}
+
+	log.Printf("⏳ Waiting for all file processing goroutines to complete...")
+	processingErr := g.Wait()
+
+	// Закрываем канал результатов после завершения всех обработчиков
+	close(results)
+	log.Printf("✅ All file processors completed, waiting for result collector...")
+
+	// Ждем завершения сборщика результатов
+	collectorErr := <-collectorDone
+
+	if processingErr != nil {
+		return fmt.Errorf("processing failed: %w", processingErr)
+	}
+	if collectorErr != nil && collectorErr != context.Canceled && collectorErr != context.DeadlineExceeded {
+		return fmt.Errorf("result collection failed: %w", collectorErr)
+	}
+
+	log.Printf("🎉 Processing completed successfully!")
+	return nil
 }
 
 func (p *FileProcessor) GetStats() ([]FileInfo, map[string][]string) {
@@ -155,7 +145,7 @@ func (p *FileProcessor) PrintSummary() {
 		}
 	}
 
-	fmt.Printf("\n📊 Итоги обработки (с context):\n")
+	fmt.Printf("\n📊 Итоги обработки (с errgroup):\n")
 	fmt.Printf("========================================\n")
 	fmt.Printf("Всего файлов обработано: %d\n", totalFiles)
 	fmt.Printf("Успешно: %d\n", totalFiles-errorCount)
@@ -173,6 +163,8 @@ func (p *FileProcessor) PrintSummary() {
 			if file.Error != nil {
 				if file.Error == context.Canceled || file.Error == context.DeadlineExceeded {
 					status = "⏹️"
+				} else if strings.Contains(file.Error.Error(), "file is empty") {
+					status = "📭"
 				} else {
 					status = "❌"
 				}
@@ -198,19 +190,16 @@ func (p *FileProcessor) PrintSummary() {
 	}
 }
 
-func (p *FileProcessor) resultCollector(ctx context.Context, output <-chan FileInfo, done chan<- bool, totalFiles int) {
+func (p *FileProcessor) resultCollector(ctx context.Context, output <-chan FileInfo, totalFiles int) error {
 	processedCount := 0
-
-	defer func() {
-		done <- true
-	}()
 
 	for {
 		select {
 		case result, ok := <-output:
 			if !ok {
-				log.Printf("📊 Result collector finished (channel closed)")
-				return
+				log.Printf("📊 Result collector finished: processed %d/%d files",
+					processedCount, totalFiles)
+				return nil
 			}
 
 			p.mu.Lock()
@@ -237,27 +226,12 @@ func (p *FileProcessor) resultCollector(ctx context.Context, output <-chan FileI
 
 			if processedCount >= totalFiles {
 				log.Printf("📊 Result collector finished (all files processed)")
-				return
+				return nil
 			}
 
 		case <-ctx.Done():
-			log.Printf("⚠️ Result collector cancelled by context")
-			return
+			log.Printf("⚠️ Result collector cancelled: %v", ctx.Err())
+			return ctx.Err()
 		}
 	}
-}
-
-func getFilesList(dirPath string) ([]string, error) {
-	var files []string
-
-	entries, err := os.ReadDir(dirPath)
-	if err != nil {
-		return nil, err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			files = append(files, filepath.Join(dirPath, entry.Name()))
-		}
-	}
-	return files, nil
 }

@@ -5,10 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"log"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -82,33 +82,28 @@ func processFile(ctx context.Context, filePath string) FileInfo {
 	return info
 }
 
-func worker(ctx context.Context, workerID int, input <-chan string, output chan<- FileInfo, wg *sync.WaitGroup) {
-	defer wg.Done()
+func processFileWithError(ctx context.Context, filePath string) (FileInfo, error) {
+	info := processFile(ctx, filePath)
 
-	log.Printf("👷 Worker %d started", workerID)
+	// Демонстрация: возвращаем ошибку для пустых файлов
+	if info.Processed && info.Size == 0 {
+		return info, fmt.Errorf("file is empty: %s", filePath)
+	}
 
-	for {
-		select {
-		case filePath, ok := <-input:
-			if !ok {
-				log.Printf("👷 Worker %d finished (channel closed)", workerID)
-				return
-			}
+	return info, info.Error
+}
 
-			log.Printf("👷 Worker %d processing: %s", workerID, filePath)
-			result := processFile(ctx, filePath)
+func getFilesList(dirPath string) ([]string, error) {
+	var files []string
 
-			select {
-			case output <- result:
-				log.Printf("✅ Worker %d finished: %s", workerID, filePath)
-			case <-ctx.Done():
-				log.Printf("⚠️ Worker %d cancelled while sending result: %s", workerID, filePath)
-				return
-			}
-
-		case <-ctx.Done():
-			log.Printf("⚠️ Worker %d cancelled by context", workerID)
-			return
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			files = append(files, filepath.Join(dirPath, entry.Name()))
 		}
 	}
+	return files, nil
 }
